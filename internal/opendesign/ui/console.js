@@ -3283,6 +3283,7 @@
     invalid_api_key: 'Key 无效',
     rate_limited: '上游限流',
     rate_limit_exceeded: '上游限流',
+    upstream_rate_limited: '上游限流',
     upstream_transport_error: '上游网络失败',
     upstream_protocol_error: '上游协议错误',
     response_limit_exceeded: '响应超限',

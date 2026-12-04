@@ -114,7 +114,7 @@ OpenDesign 生产接口：
   - 这是对上游限制的**近似**。上线后的测量表明上游按账号限制每分钟用量（约 20,000 token，在请求完成时记账），一批请求之后要等的时间与用掉的 token 成正比，不是固定值。合适的 `rest_seconds` 大约是「并发上限 × 平均每个请求的 token ÷ 20000 × 60」秒：线上请求平均 1.4 万 token、并发上限 4 时约 170 秒。默认值 65 秒只适合单个请求，线上设为 180。
 
 - **并发上限**：同一个上游密钥同时在途的请求数达到 `max_in_flight`（默认 4）时，新请求被本地拒绝，状态 429，错误类型 `account_busy`，消息带 `[upstream:account_busy]`。多个凭据记录使用同一个上游密钥时共用一个额度。
-- **限流后挂起**：上游返回限流（HTTP 429，或响应体／流事件里的 `rate_limit_exceeded`、`tier_limit_exceeded`）后，该账号挂起 `hold_seconds`（默认 60）。挂起期间的请求被本地拒绝，错误类型 `account_held`，消息带同一个 marker。
+- **限流后挂起**：上游返回限流（HTTP 429，或响应体／流事件里的 `rate_limit_exceeded`、`tier_limit_exceeded`、`upstream_rate_limited`，含 HTTP 503/429）后，该账号挂起 `hold_seconds`（默认 60）。挂起期间的请求被本地拒绝，错误类型 `account_held`，消息带同一个 marker。`0.6.2` 起即使并发保护关闭，上游在 `503`/`429` 响应头返回的 `Retry-After` 也会通过 `retry_after_seconds` 透传给宿主冷却。
   - 到期后只放行一个请求作为试探；它被上游接受（流式为流打开时）才恢复到完整上限，再次被限流则挂起时长翻倍，直到 `max_hold_seconds`（默认 300）。
   - 同一批在途请求一起被拒只算一次；账号被拒之前就在途的请求后来成功，不解除挂起。
   - 上游自己给出的 `Retry-After` 只会延长挂起，且不超过最长挂起。
@@ -289,7 +289,7 @@ plugins:
 ## 发布 tag
 
 - 发布 tag 使用 `open-design-vX.Y.Z` 形式，不创建或覆盖上游 `v*` tag；不使用或复用不安全的 `open-design-v0.4.6`。
-- 工作流触发 `open-design-v*`，去掉前缀后与 `internal/opendesign` 的 `Version` 和 registry 版本比对，三者必须同步（当前源码 `0.6.1`）。
+- 工作流触发 `open-design-v*`，去掉前缀后与 `internal/opendesign` 的 `Version` 和 registry 版本比对，三者必须同步（当前源码 `0.6.2`）。
 - CPA 插件商店解析 GitHub latest release 时要求 tag 以数字开头，因此从自有源安装时需显式指定已发布且适合当前环境的 tag/版本。
 - `open-design-v0.4.11` 已发布并标记 Latest，五平台构建全绿（[release run 42341153176](https://github.com/ruruamour/cpa-plugin-open-design/actions/runs/42341153176)），首次运行即完成。`open-design-v0.4.10` 已发布并标记 Latest，五平台构建全绿（[release run 42273570550](https://github.com/ruruamour/cpa-plugin-open-design/actions/runs/42273570550)）；前三次运行因 GitHub 未分配 `macos-15` arm64 runner 被取消（各排队约 15 分钟），第四次重跑取得 runner 后完成。`open-design-v0.4.9` 已发布并标记 Latest，五平台构建全绿（[release run 42206328455](https://github.com/ruruamour/cpa-plugin-open-design/actions/runs/42206328455)）；首次运行因 GitHub 未分配 `macos-15` arm64 runner 被取消两次（各排队 15 分钟），第三次重跑取得 runner 后完成。`open-design-v0.4.7` 已发布并标记 Latest，五平台构建全绿（[release run 42167937013](https://github.com/ruruamour/cpa-plugin-open-design/actions/runs/42167937013)）；`open-design-v0.4.4` 已从 draft 转为正式 Release。`0.4.5` 与 `0.4.6` 的发布运行未产出可用资产，`0.4.6` 禁止使用；`0.4.0` 的 tag 因 Windows 平台构建失败未产出 Release。分支与生产交付状态见验证记录。
 

@@ -14,7 +14,7 @@ import (
 
 const (
 	// Version is the plugin version advertised at registration.
-	Version = "0.6.1"
+	Version = "0.6.2"
 	// PluginID is the CPA plugin identifier and management path segment.
 	PluginID = "open-design"
 	// Provider is the CPA provider key for this plugin.
@@ -57,10 +57,10 @@ type APIError struct {
 	// quota signal. They are never serialized into the client-facing error.
 	quotaExhausted bool
 	quotaResetAt   time.Time
-	// upstreamRetryAfter is the delay the upstream itself asked for on a
-	// rejection. hostRetryAfter is the cooldown the concurrency gate decided
-	// the host should apply to the account; it leaves the plugin only as
-	// retry_after_seconds, never as text.
+	// upstreamRetryAfter is the delay the upstream itself asked for via
+	// Retry-After on a 429 or 503 rejection. hostRetryAfter is the cooldown
+	// the concurrency gate decided the host should apply to the account; both
+	// leave the plugin only as retry_after_seconds, never as text.
 	upstreamRetryAfter time.Duration
 	hostRetryAfter     time.Duration
 }

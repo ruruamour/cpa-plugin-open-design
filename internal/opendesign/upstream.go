@@ -286,10 +286,17 @@ func upstreamErrorFromResponseObserved(status, observedStatus int, headers http.
 	now := time.Now()
 	resetAt, exhausted := quotaPauseSignal(observedStatus, headers, body, now)
 	var retryAfter time.Duration
-	if observedStatus == http.StatusTooManyRequests {
+	if observedStatus == http.StatusTooManyRequests || observedStatus == http.StatusServiceUnavailable {
 		// Bounded by the same parser the quota pause uses; the concurrency gate
-		// caps it again at its own maximum hold.
-		if at := quotaResetTimeFromHeaders(headers, now); !at.IsZero() {
+		// caps it again at its own maximum hold. json.Unmarshal into http.Header
+		// preserves lowercase JSON keys, so fall back to case-insensitive lookup.
+		retryHeaders := headers
+		if strings.TrimSpace(headers.Get("Retry-After")) == "" {
+			if raw := headerValueFold(headers, "Retry-After"); raw != "" {
+				retryHeaders = http.Header{"Retry-After": []string{raw}}
+			}
+		}
+		if at := quotaResetTimeFromHeaders(retryHeaders, now); !at.IsZero() {
 			retryAfter = at.Sub(now)
 		}
 	}
@@ -310,7 +317,7 @@ func upstreamErrorFromResponseObserved(status, observedStatus int, headers http.
 // key on distinct markers.
 func isKnownUpstreamCode(code string) bool {
 	switch code {
-	case "invalid_api_key", "invalid_request", "rate_limit_exceeded", "insufficient_quota", "insufficient_balance",
+	case "invalid_api_key", "invalid_request", "rate_limit_exceeded", "upstream_rate_limited", "insufficient_quota", "insufficient_balance",
 		"model_not_found", "context_length_exceeded", "server_error", "server_overloaded", "tier_limit_exceeded":
 		return true
 	default:
@@ -345,6 +352,20 @@ func knownUpstreamCodeFromMessage(body []byte) string {
 		}
 		start += index + len(marker)
 	}
+}
+
+func headerValueFold(headers http.Header, name string) string {
+	for k, values := range headers {
+		if !strings.EqualFold(k, name) {
+			continue
+		}
+		for _, v := range values {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
 }
 
 func truncate(b []byte, limit int) []byte {

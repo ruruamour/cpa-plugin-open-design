@@ -517,7 +517,7 @@ func concurrencyRejection(err error) (time.Duration, bool) {
 		return 0, false
 	}
 	switch apiErr.Kind {
-	case "rate_limit_exceeded", "tier_limit_exceeded":
+	case "rate_limit_exceeded", "tier_limit_exceeded", "upstream_rate_limited":
 		return apiErr.upstreamRetryAfter, true
 	case "insufficient_quota", "insufficient_balance":
 		return 0, false
@@ -548,7 +548,8 @@ func (s *Service) settleConcurrency(lease *quotaInFlightLease, requestErr error)
 		return
 	}
 	var apiErr *APIError
-	if errors.As(requestErr, &apiErr) && apiErr != nil && apiErr.Status == http.StatusTooManyRequests {
+	if errors.As(requestErr, &apiErr) && apiErr != nil &&
+		(apiErr.Status == http.StatusTooManyRequests || apiErr.Status == http.StatusServiceUnavailable) {
 		// One second of slack: the host's cooldown should end after the hold, so
 		// its next attempt is the probe rather than one more local refusal.
 		apiErr.hostRetryAfter = hold + time.Second
@@ -571,27 +572,42 @@ func isConcurrencyKind(kind string) bool {
 
 // HostRetryAfterFor returns the cooldown to send to the host next to
 // hostStatus, the status the host is actually given. The host reads a retry
-// hint only for a 429, and HostErrorDetails may have neutralized the status, so
+// hint on 429 and 503 rejections when the returned status matches the error's
+// own status, and HostErrorDetails may have neutralized hostStatus to 0, so
 // anything else gets none: a cooldown must never travel with a status the
 // plugin decided the host should not schedule on.
 func HostRetryAfterFor(err error, hostStatus int) int {
-	if hostStatus != http.StatusTooManyRequests {
+	if hostStatus != http.StatusTooManyRequests && hostStatus != http.StatusServiceUnavailable {
+		return 0
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr == nil || apiErr.Status != hostStatus {
 		return 0
 	}
 	return HostRetryAfterSeconds(err)
 }
 
 // HostRetryAfterSeconds returns the cooldown the concurrency gate attached to
-// this error, or 0 when there is none. Callers that talk to the host use
-// HostRetryAfterFor.
+// this error, or the upstream Retry-After captured on a 429/503 rejection when
+// the gate did not set a hold, or 0 when there is none. Callers that talk to
+// the host use HostRetryAfterFor.
 func HostRetryAfterSeconds(err error) int {
 	var apiErr *APIError
-	if !errors.As(err, &apiErr) || apiErr == nil || apiErr.hostRetryAfter <= 0 {
+	if !errors.As(err, &apiErr) || apiErr == nil {
 		return 0
 	}
-	seconds := int((apiErr.hostRetryAfter + time.Second - 1) / time.Second)
-	if seconds > concurrencyHoldLimitSeconds+1 {
-		seconds = concurrencyHoldLimitSeconds + 1
+	delay := apiErr.hostRetryAfter
+	maxSeconds := concurrencyHoldLimitSeconds + 1
+	if delay <= 0 {
+		if apiErr.upstreamRetryAfter <= 0 {
+			return 0
+		}
+		delay = apiErr.upstreamRetryAfter
+		maxSeconds = concurrencyHoldLimitSeconds
+	}
+	seconds := int((delay + time.Second - 1) / time.Second)
+	if seconds > maxSeconds {
+		seconds = maxSeconds
 	}
 	return seconds
 }

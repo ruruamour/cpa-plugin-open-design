@@ -246,18 +246,22 @@ class FakeUpstream:
                     "body": body,
                 })
 
-            def _buffer(self, status, payload, ctype="application/json"):
+            def _buffer(self, status, payload, ctype="application/json", headers=None):
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(payload)))
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(payload)
 
             def do_GET(self):
                 self._record(b"")
-                for suffix, (status, payload) in outer.fail.items():
+                for suffix, entry in outer.fail.items():
                     if self.path.endswith(suffix):
-                        self._buffer(status, payload.encode())
+                        status, payload = entry[0], entry[1]
+                        hdrs = entry[2] if len(entry) > 2 else None
+                        self._buffer(status, payload.encode(), headers=hdrs)
                         return
                 if self._billing():
                     return
@@ -292,9 +296,11 @@ class FakeUpstream:
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
                 self._record(raw)
-                for suffix, (status, payload) in outer.fail.items():
+                for suffix, entry in outer.fail.items():
                     if self.path.endswith(suffix):
-                        self._buffer(status, payload.encode())
+                        status, payload = entry[0], entry[1]
+                        hdrs = entry[2] if len(entry) > 2 else None
+                        self._buffer(status, payload.encode(), headers=hdrs)
                         return
                 if not self.path.endswith("/chat/completions"):
                     self._buffer(404, b'{"error":{"message":"not found"}}')
@@ -3646,9 +3652,45 @@ def run(artifact, version):
                                    "code": detail.get("code")}
         upstream.fail.clear()
         evidence["http_status"] = statuses
-        # With the protection off (as above) a 429 carries no cooldown.
+        # With the protection off (as above) a 429 without Retry-After carries no cooldown.
         require("retry_after_seconds" not in (envelope.get("error") or {}),
                 "a 429 carries a cooldown although the protection is off: %s" % envelope.get("error"))
+
+        # With the protection off, 503 upstream_rate_limited forwards upstream Retry-After.
+        upstream.fail["/chat/completions"] = (
+            503,
+            json.dumps({
+                "error": {
+                    "code": "upstream_rate_limited",
+                    "message": "[code=upstream_rate_limited] The service is temporarily busy. Please retry later.",
+                    "type": "upstream_rate_limited",
+                }
+            }),
+            {"Retry-After": "174"},
+        )
+        rc, envelope = plugin.raw_call("executor.execute", {
+            "AuthID": credential_id, "AuthProvider": PLUGIN_ID,
+            "Model": "deepseek-flash", "Format": "chat-completions",
+            "Payload": base64.b64encode(json.dumps({
+                "model": "deepseek-flash",
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode()).decode(),
+            "StorageJSON": storage, "host_callback_id": "fail-cb-503"})
+        upstream.fail.clear()
+        wire503 = envelope.get("error") or {}
+        require(not envelope.get("ok") and wire503.get("http_status") == 503
+                and wire503.get("code") == "upstream_rate_limited",
+                "unexpected 503 upstream_rate_limited envelope: %s" % wire503)
+        require("[upstream:upstream_rate_limited]" in wire503.get("message", "")
+                and "server misbehaving" not in wire503.get("message", ""),
+                "unexpected 503 message: %s" % wire503)
+        require(wire503.get("retry_after_seconds") == 174,
+                "503 upstream_rate_limited retry_after_seconds=%r, want 174" % wire503.get("retry_after_seconds"))
+        evidence["http_status"]["503_upstream_rate_limited"] = {
+            "http_status": wire503["http_status"],
+            "code": wire503["code"],
+            "retry_after_seconds": wire503["retry_after_seconds"],
+        }
 
         # ---- the cooldown the host is given, on the wire ----
         # retry_after_seconds is an optional field of the public plugin ABI. It is

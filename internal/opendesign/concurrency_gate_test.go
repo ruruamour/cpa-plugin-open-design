@@ -1958,3 +1958,77 @@ func TestSwitchingTheProtectionOffKeepsOnlyTheLastEnd(t *testing.T) {
 		t.Fatalf("%d entries left for an account with a hold and no finished request", left)
 	}
 }
+
+func TestUpstreamRateLimited503AndRetryAfterForwarding(t *testing.T) {
+	make503 := func(retryAfter string) error {
+		headers := http.Header{}
+		if retryAfter != "" {
+			headers.Set("Retry-After", retryAfter)
+		}
+		return upstreamErrorFromResponse(http.StatusServiceUnavailable, headers,
+			[]byte(`{"error":{"code":"upstream_rate_limited","message":"[code=upstream_rate_limited] The service is temporarily busy. Please retry later.","type":"upstream_rate_limited"}}`))
+	}
+
+	// concurrencyRejection covers 503 upstream_rate_limited and stream-embedded 200 upstream_rate_limited.
+	if hint, rejected := concurrencyRejection(make503("174")); !rejected || hint < 173*time.Second || hint > 175*time.Second {
+		t.Fatalf("503 upstream_rate_limited concurrencyRejection = (%s, %v), want (~174s, true)", hint, rejected)
+	}
+	inStream := upstreamErrorFromResponseObserved(http.StatusBadGateway, http.StatusOK, nil,
+		[]byte(`{"error":{"code":"upstream_rate_limited"}}`))
+	if _, rejected := concurrencyRejection(inStream); !rejected {
+		t.Fatal("stream-embedded upstream_rate_limited was not treated as an upstream rate limit")
+	}
+
+	// Gate OFF: upstream Retry-After is forwarded on matching 503 status only,
+	// including lowercase JSON-RPC header keys ("retry-after").
+	errWithHint := make503("174")
+	if got := HostRetryAfterFor(errWithHint, http.StatusServiceUnavailable); got != 174 {
+		t.Fatalf("HostRetryAfterFor(503, 503) = %d, want 174", got)
+	}
+	errLower := upstreamErrorFromResponse(http.StatusServiceUnavailable, http.Header{"retry-after": []string{"174"}},
+		[]byte(`{"error":{"code":"upstream_rate_limited"}}`))
+	if got := HostRetryAfterFor(errLower, http.StatusServiceUnavailable); got != 174 {
+		t.Fatalf("HostRetryAfterFor(503 lowercase header, 503) = %d, want 174", got)
+	}
+	for _, mismatch := range []int{0, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusBadRequest} {
+		if got := HostRetryAfterFor(errWithHint, mismatch); got != 0 {
+			t.Fatalf("HostRetryAfterFor(503, %d) = %d, want 0", mismatch, got)
+		}
+	}
+	if got := HostRetryAfterFor(make503(""), http.StatusServiceUnavailable); got != 0 {
+		t.Fatalf("503 without Retry-After gave %d, want 0", got)
+	}
+
+	// Gate ON: 503 upstream_rate_limited holds the account and sets hostRetryAfter (174 + 1 = 175).
+	s, _, id, _ := gateFixture(t)
+	lease := gateAdmit(t, s, id)
+	errHeld := make503("174")
+	s.settleConcurrency(lease, errHeld)
+	lease.release(s)
+	if got := HostRetryAfterFor(errHeld, http.StatusServiceUnavailable); got != 175 {
+		t.Fatalf("held 503 HostRetryAfterFor = %d, want 175", got)
+	}
+	if refused := gateRefused(t, s, id); streamErrorCode(refused) != concurrencyHeldKind {
+		t.Fatalf("after 503 upstream_rate_limited account is %v, want held", refused)
+	}
+
+	// Buffered and stream-close paths emit retry_after_seconds: 174 on 503 and omit it on 502.
+	s2, host2 := newTestService(t)
+	s2.finishOutputStream("client-503", make503("174"))
+	_, detail503 := closeDetail(t, host2)
+	if detail503["http_status"] != http.StatusServiceUnavailable || detail503["retry_after_seconds"] != 174 {
+		t.Fatalf("503 stream close detail = %v, want http_status 503 and retry_after_seconds 174", detail503)
+	}
+
+	s3, host3 := newTestService(t)
+	err502 := upstreamErrorFromResponseObserved(http.StatusBadGateway, http.StatusServiceUnavailable,
+		http.Header{"Retry-After": []string{"174"}}, []byte(`{"error":{"code":"upstream_rate_limited"}}`))
+	s3.finishOutputStream("client-502", err502)
+	_, detail502 := closeDetail(t, host3)
+	if detail502["http_status"] != http.StatusBadGateway {
+		t.Fatalf("502 stream close status = %v, want 502", detail502["http_status"])
+	}
+	if _, present := detail502["retry_after_seconds"]; present {
+		t.Fatalf("502 close detail carried retry_after_seconds: %v", detail502)
+	}
+}

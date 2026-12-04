@@ -691,3 +691,50 @@ func fileMode(t *testing.T, path string) os.FileMode {
 	}
 	return info.Mode().Perm()
 }
+
+func TestErrorRulesClassifyUpstreamRateLimited503AndMessageMarker(t *testing.T) {
+	headers := http.Header{"Retry-After": []string{"174"}}
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{
+			name: "structured code",
+			body: []byte(`{"error":{"code":"upstream_rate_limited","message":"[code=upstream_rate_limited] The service is temporarily busy. Please retry later.","type":"upstream_rate_limited"}}`),
+		},
+		{
+			name: "message marker only",
+			body: []byte(`{"error":{"message":"[code=upstream_rate_limited] The service is temporarily busy. Please retry later."}}`),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := upstreamErrorFromResponse(http.StatusServiceUnavailable, headers, tc.body)
+			var apiErr *APIError
+			if !asAPIError(err, &apiErr) {
+				t.Fatalf("error is %T, want *APIError", err)
+			}
+			if apiErr.Kind != "upstream_rate_limited" {
+				t.Fatalf("kind = %q, want upstream_rate_limited", apiErr.Kind)
+			}
+			if apiErr.quotaExhausted {
+				t.Fatal("upstream_rate_limited must not trigger quotaExhausted")
+			}
+			if got, want := apiErr.Message, upstreamErrorMarkerFor("upstream_rate_limited")+" upstream request failed: service unavailable"; got != want {
+				t.Fatalf("message = %q, want %q", got, want)
+			}
+			rule := matchErrorRule(defaultErrorRules(), statusOf(err), apiErr.Message)
+			if rule == nil || rule.Action != "continue-and-cooldown" {
+				t.Fatalf("rule = %+v, want continue-and-cooldown", rule)
+			}
+			if class := hostSchedulingClass(nil, statusOf(err), apiErr.Message, apiErr.Kind); class != hostScheduleCredential {
+				t.Fatalf("hostSchedulingClass with empty rules = %d, want hostScheduleCredential (%d)", class, hostScheduleCredential)
+			}
+			s, _ := newTestService(t)
+			_, hostStatus := s.HostErrorDetails(err)
+			if hostStatus != http.StatusServiceUnavailable {
+				t.Fatalf("HostErrorDetails status = %d, want 503", hostStatus)
+			}
+		})
+	}
+}

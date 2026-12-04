@@ -122,6 +122,7 @@ func defaultErrorRules() []RequestErrorRule {
 	return []RequestErrorRule{
 		{Status: http.StatusBadRequest, Match: []string{upstreamErrorMarkerFor("tier_limit_exceeded")}, Action: "continue-and-cooldown"},
 		{Status: http.StatusTooManyRequests, Match: []string{upstreamErrorMarkerFor("rate_limit_exceeded")}, Action: "continue-and-cooldown"},
+		{Status: http.StatusTooManyRequests, Match: []string{upstreamErrorMarkerFor("upstream_rate_limited")}, Action: "continue-and-cooldown"},
 		{Status: http.StatusTooManyRequests, Match: []string{upstreamErrorMarkerFor("insufficient_quota")}, Action: "continue-and-cooldown"},
 		// A quota-blocked credential may still be selected briefly while CPA's
 		// auth-file watcher catches up. This local marker permits another account
@@ -146,6 +147,7 @@ func defaultErrorRules() []RequestErrorRule {
 		{Status: http.StatusForbidden, Match: []string{upstreamErrorMarkerFor("invalid_api_key")}, Action: "stop-and-cooldown"},
 		{Status: http.StatusInternalServerError, Match: []string{upstreamErrorMarkerFor("server_error")}, Action: "continue-and-cooldown"},
 		{Status: http.StatusServiceUnavailable, Match: []string{upstreamErrorMarkerFor("server_overloaded")}, Action: "continue-and-cooldown"},
+		{Status: http.StatusServiceUnavailable, Match: []string{upstreamErrorMarkerFor("upstream_rate_limited")}, Action: "continue-and-cooldown"},
 	}
 }
 
@@ -220,7 +222,7 @@ func hostSchedulingClass(rules []RequestErrorRule, status int, message, kind str
 		return hostScheduleNeutral
 	}
 	switch kind {
-	case "invalid_api_key", "rate_limit_exceeded", "insufficient_quota", "insufficient_balance",
+	case "invalid_api_key", "rate_limit_exceeded", "upstream_rate_limited", "insufficient_quota", "insufficient_balance",
 		"model_not_found", "context_length_exceeded", "quota_blocked":
 		return hostScheduleCredential
 	}
